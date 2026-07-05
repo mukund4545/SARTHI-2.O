@@ -30,7 +30,7 @@ recognizer = sr.Recognizer()
 
 # ── Tesseract path (Windows default) ─────────────────────────────────────────
 # If OCR fails, set this to your Tesseract install path:
-# pytesseract.pytesseract.tesseract_cmd = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+pytesseract.pytesseract.tesseract_cmd = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
 
 # ══════════════════════════════════════════════════════════════════════════════
 #  SCREEN VISION
@@ -61,30 +61,37 @@ def ocr_screen() -> str:
 
 
 def read_screen_with_vision(question: str = "Describe what you see on the screen.") -> str:
-    """Send a screenshot to llava (vision model) and ask a question about it."""
+    """Send a screenshot to llava using /api/generate (correct endpoint for vision)."""
     _, img = take_screenshot(save=False)
 
-    # Convert PIL image to base64
+    # Downscale to 1280px wide max — faster for llava without losing readability
+    max_w = 1280
+    if img.width > max_w:
+        ratio = max_w / img.width
+        img = img.resize((max_w, int(img.height * ratio)), Image.LANCZOS)
+
+    # Convert to base64 JPEG (smaller than PNG, llava handles it fine)
     buf = io.BytesIO()
-    img.save(buf, format="PNG")
+    img.convert("RGB").save(buf, format="JPEG", quality=85)
     b64 = base64.b64encode(buf.getvalue()).decode()
 
+    # llava needs images at TOP LEVEL of payload, using /api/generate not /api/chat
     payload = {
         "model": VISION_MODEL,
-        "messages": [{
-            "role": "user",
-            "content": question,
-            "images": [b64],
-        }],
+        "prompt": question,
+        "images": [b64],
         "stream": False,
     }
 
     try:
-        r = requests.post(OLLAMA_CHAT_URL, json=payload, timeout=60)
+        print("👁️  Sending screen to llava... (may take 10-30s)")
+        r = requests.post("http://localhost:11434/api/generate", json=payload, timeout=120)
         r.raise_for_status()
-        return r.json()["message"]["content"]
+        return r.json().get("response", "(no response from llava)")
     except requests.exceptions.ConnectionError:
         return f"❌ Ollama not running, or '{VISION_MODEL}' not pulled.\n   Run: ollama pull {VISION_MODEL}"
+    except requests.exceptions.Timeout:
+        return "❌ llava timed out — try again."
     except Exception as e:
         return f"❌ Vision error: {e}"
 
@@ -226,6 +233,7 @@ APPS = {
     "excel":      "excel.exe",
     "powerpoint": "powerpnt.exe",
     "task manager": "taskmgr.exe",
+    "whatsapp":"WhatsApp.exe",
 }
 
 
