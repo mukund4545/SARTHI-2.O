@@ -14,6 +14,8 @@ from PIL import Image
 import pytesseract
 import psutil
 import io
+import threading
+import pyttsx3
 
 # ── Config ────────────────────────────────────────────────────────────────────
 SCREENSHOTS_DIR = os.path.join(os.path.expanduser("~"), "Desktop", "Sarthi_Screenshots")
@@ -28,9 +30,42 @@ pyautogui.PAUSE     = 0.3           # small delay between actions
 
 recognizer = sr.Recognizer()
 
+# ── Text-to-Speech engine ─────────────────────────────────────────────────
+# Single engine + queue to avoid "run loop already started" error
+import queue as _queue
+_tts_queue = _queue.Queue()
+
+def _tts_worker():
+    """Background thread that owns the pyttsx3 engine exclusively."""
+    engine = pyttsx3.init()
+    engine.setProperty("rate", 175)
+    engine.setProperty("volume", 1.0)
+    while True:
+        text = _tts_queue.get()          # blocks until there's something to say
+        if text is None:                 # None = shutdown signal
+            break
+        try:
+            engine.say(text)
+            engine.runAndWait()
+        except Exception:
+            pass
+        finally:
+            _tts_queue.task_done()
+
+_tts_thread = threading.Thread(target=_tts_worker, daemon=True)
+_tts_thread.start()
+
+def speak(text: str):
+    """Queue text to be spoken — never blocks, never crashes on overlap."""
+    clean = re.sub(r'[^\x00-\x7F]+', '', text)   # strip emoji / non-ascii
+    clean = clean.strip()
+    if clean:
+        _tts_queue.put(clean)
+
+
 # ── Tesseract path (Windows default) ─────────────────────────────────────────
 # If OCR fails, set this to your Tesseract install path:
-pytesseract.pytesseract.tesseract_cmd = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+# pytesseract.pytesseract.tesseract_cmd = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
 
 # ══════════════════════════════════════════════════════════════════════════════
 #  SCREEN VISION
@@ -233,7 +268,6 @@ APPS = {
     "excel":      "excel.exe",
     "powerpoint": "powerpnt.exe",
     "task manager": "taskmgr.exe",
-    "whatsapp":"WhatsApp.exe",
 }
 
 
@@ -317,15 +351,24 @@ def parse_and_execute(command: str) -> str | None:
         return paste_text()
 
     # ── Type text ─────────────────────────────────────────────────────
+    # IMPORTANT: matched BEFORE Ollama fallback so "type what is 2+2"
+    # literally types the text rather than sending it to the LLM.
     if cmd.startswith("type ") or cmd.startswith("write "):
-        # "type hello world" or type "hello world"
-        quoted = _extract_quoted(command)
-        if quoted:
-            return type_text(quoted)
-        # Everything after the verb
+        # Strip the verb, preserve original casing
         raw = re.sub(r'^(type|write)\s+', '', command, flags=re.IGNORECASE).strip()
-        if raw:
-            return type_text(raw)
+        # If user quoted it, use the quoted portion
+        quoted = _extract_quoted(raw)
+        text_to_type = quoted if quoted else raw
+        if text_to_type:
+            return type_text(text_to_type)
+
+    # ── Type the ANSWER to something (asks Ollama then types result) ───
+    if re.match(r'^type (the )?(answer|result) (to|of) .+', cmd):
+        question = re.sub(r'^type (the )?(answer|result) (to|of) ', '', cmd).strip()
+        print(f"🤔 Getting answer to: {question}")
+        answer = ask_ollama_silent(question)
+        speak(f"Typing: {answer}")
+        return type_text(answer)
 
     # ── Press Enter ───────────────────────────────────────────────────
     if cmd in ("press enter", "hit enter", "enter"):
@@ -423,6 +466,23 @@ If the user's request is conversational, answer helpfully and concisely.
 Always be friendly, brief, and to the point."""
 
 
+def ask_ollama_silent(user_message: str) -> str:
+    """Ask Ollama and return reply without printing — used when we need to type the answer."""
+    payload = {
+        "model": OLLAMA_MODEL,
+        "messages": [
+            {"role": "system", "content": "Answer in ONE short sentence or a single value. No explanation."},
+            {"role": "user", "content": user_message},
+        ],
+        "stream": False,
+    }
+    try:
+        r = requests.post(OLLAMA_CHAT_URL, json=payload, timeout=30)
+        return r.json()["message"]["content"].strip()
+    except Exception:
+        return "sorry, could not get answer"
+
+
 def ask_ollama(user_message: str) -> str:
     conversation_history.append({"role": "user", "content": user_message})
     payload = {
@@ -473,8 +533,10 @@ def process_command(command: str):
     result = parse_and_execute(command)
     if result is not None:
         print(f"\n🤖 Sarthi: {result}\n")
+        speak(result)
     else:
-        ask_ollama(command)
+        reply = ask_ollama(command)
+        speak(reply)
 
 
 def print_help():
